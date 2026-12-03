@@ -34,6 +34,14 @@ jobs:
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
           curl -sf -X POST localhost:8000/tickets/$id/triage \
             | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["status"] == "routed", d; print("routed to", d["routing"]["team"])'
+      - name: Start the dashboard container and check it answers
+        run: |
+          docker run -d --name dashboard -p 8501:8501 ai-ticket-triage \
+            streamlit run app/dashboard.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
+          for i in $(seq 1 60); do curl -sf localhost:8501/_stcore/health && break; sleep 1; done
+          curl -sf localhost:8501/_stcore/health
       - name: Show container logs if something failed
         if: failure()
-        run: docker logs api
+        run: |
+          docker logs api || true
+          docker logs dashboard || true

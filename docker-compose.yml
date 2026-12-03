@@ -15,5 +15,26 @@ services:
       - ticket-data:/app/storage   # the SQLite database survives restarts and rebuilds
     restart: unless-stopped
 
+  dashboard:
+    build: .                       # same image as the API (the second build is fully cached)
+    image: ai-ticket-triage
+    command: ["streamlit", "run", "app/dashboard.py",
+              "--server.address", "0.0.0.0", "--server.port", "8501", "--server.headless", "true"]
+    ports:
+      - "8501:8501"
+    environment:
+      DATABASE_PATH: /app/storage/tickets.db
+    volumes:
+      - ticket-data:/app/storage   # same database as the API; the dashboard only reads it
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    depends_on:
+      - api
+    restart: unless-stopped
+
 volumes:
   ticket-data:
