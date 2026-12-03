@@ -2,10 +2,51 @@
 
 ![tests](https://github.com/govindabhattarai03/ai-ticket-triage/actions/workflows/tests.yml/badge.svg)
 
-An internal tool that uses an LLM to automate how a company handles incoming support tickets:
-classify each ticket, extract its key details, score its urgency, summarise it and route it to the right team.
+An internal tool that uses an LLM to automate how a company handles incoming support tickets
+(English and French): classify each ticket, score its urgency, summarise it, apply business rules
+and route it to the right team with an SLA. Results are stored in SQLite, measured against
+labelled data, and shown on a live dashboard. Everything runs with one `docker compose up`.
 
-> 🚧 Work in progress, built in stages. See the roadmap below.
+**Stack:** Python · FastAPI · Pydantic · Gemini (OpenAI-compatible API) / Ollama · SQLite ·
+pandas · Streamlit · Docker · GitHub Actions · pytest
+
+![Dashboard](docs/dashboard.png)
+
+## Results
+
+Measured on 50 labelled tickets (EN/FR) with `gemini-3.5-flash-lite`.
+Full reports: [`reports/evaluation.md`](reports/evaluation.md) and
+[`reports/model_comparison.md`](reports/model_comparison.md).
+
+| Metric | Result |
+|---|---|
+| Category accuracy | **100%** |
+| Urgency accuracy (after business rules) | **88%** (90% on a later run) |
+| High-urgency tickets caught | **11 / 11** |
+| Serious urgency errors (high ↔ low) | **0** |
+| Invalid JSON answers retried | 0 |
+| Tokens per ticket | ~383 (324 in, 59 out) |
+| Estimated cost per 1,000 tickets (paid tier) | **~$0.24** |
+| Median time per ticket (free tier) | 21.7 s on one day, 5.5 s on another |
+
+### What the measurements showed
+
+- **Urgency errors are all one step off.** The 6 wrong urgencies are medium ↔ high or medium ↔ low
+  (3 too high, 3 too low). The model never called a high-urgency ticket low, which is the error
+  that would hurt most.
+- **Speed depends on the provider, not on the code.** Same model, same code, same tickets: the median
+  time was 21.7 s one day and 5.5 s another. The metrics rule out the usual suspects: 0 rate limits
+  (HTTP 429), 0 JSON retries, and short answers (~59 output tokens). The larger Gemini models answered
+  `503 "high demand"` on the free tier. In production this means a paid tier, a timeout
+  (`LLM_TIMEOUT`), retries with backoff, and a fallback, all of which the client already has.
+- **The business rules changed no urgency on this dataset**, because the LLM already got those
+  tickets right. They are guarantees, not fixes: the one security incident (T022) is always sent to
+  the security team and to a human, whatever the model says. The rules are tested against all
+  50 labels so they can never overturn a correct answer.
+- **The LLM's confidence score is not useful.** Every answer had confidence ≥ 0.8, wrong ones
+  included, so confidence alone cannot decide which tickets a human should check.
+- **50 tickets is small.** 100% category accuracy here does not mean 100% in production; a bigger
+  dataset is the first next step (see *Limitations*).
 
 ## Roadmap
 
@@ -14,7 +55,27 @@ classify each ticket, extract its key details, score its urgency, summarise it a
 - [x] **Stage 3:** urgency and summary from the LLM, business rules, routing to teams with SLAs
 - [x] **Stage 4:** SQLite storage and an idempotent, resumable batch job
 - [x] **Stage 5:** evaluation against labels, and model comparison (accuracy, speed, rate limits, cost)
-- [ ] **Stage 6:** Docker, dashboard and final documentation
+- [x] **Stage 6:** Docker and docker compose, CI that tests the container, Streamlit dashboard, documentation
+
+## Quick start with Docker
+
+```bash
+cp .env.example .env        # Windows: copy .env.example .env
+                            # then put your Gemini key in .env, or set LLM_PROVIDER=fake (no key needed)
+docker compose up --build
+```
+
+- API: <http://localhost:8000/docs>
+- Dashboard: <http://localhost:8501>
+
+In a second terminal, triage the 50 sample tickets and watch the dashboard fill up:
+
+```bash
+docker compose exec api python -m app.batch data/sample_tickets.jsonl
+```
+
+The database lives in the Docker volume `ticket-data`, so it survives restarts and rebuilds.
+`docker compose down` stops everything; `docker compose down -v` also deletes the data.
 
 ## How triage works
 
@@ -79,7 +140,7 @@ The LLM is behind a small interface (`complete(system, user) -> str`), so the pr
 | `ollama` | A model running locally with [Ollama](https://ollama.com), no key, no data leaves the machine |
 | `fake` | A keyword-based stand-in: works offline, used for development and tests |
 
-## Run it
+## Run it without Docker
 
 ```bash
 python -m venv .venv
@@ -88,6 +149,7 @@ pip install -r requirements.txt
 
 cp .env.example .env             # then put your Gemini key in .env (or set LLM_PROVIDER=fake)
 uvicorn app.main:app --reload    # open http://localhost:8000/docs
+streamlit run app/dashboard.py   # open http://localhost:8501
 pytest -q
 ```
 
@@ -171,6 +233,31 @@ FROM tickets WHERE llm_urgency <> final_urgency;
 SELECT id, subject, category, confidence FROM tickets WHERE needs_human_review = 1;
 ```
 
+## Dashboard
+
+`app/dashboard.py` is a Streamlit page that reads the same SQLite database as the API:
+headline numbers (tickets routed, high-urgency share, human review, median time, estimated cost),
+tickets per team and per urgency, accuracy against the labelled tickets, and the latest tickets.
+
+- It opens the database **read-only** (`?mode=ro`), so it can never change or lock the API's data.
+- Results are cached for 10 seconds, so the page stays fast while the batch job is writing.
+- It copes with databases created before the metrics existed (stage 4): a read-only reader
+  cannot migrate the schema, so missing columns are filled in after reading instead of crashing.
+- The data logic (`app/dashboard_data.py`) is separate from the page, so it is unit-tested,
+  and the page itself is rendered in the tests with Streamlit's `AppTest`.
+
+## Docker and CI
+
+- **One image, two services.** `docker compose` runs the API and the dashboard from the same image,
+  sharing one named volume for the database.
+- **Small and safe image:** `python:3.12-slim`, dependencies installed before the code is copied
+  (so code changes rebuild in seconds), runs as a non-root user, `HEALTHCHECK` on `/health`.
+- **No secrets in the image:** `.dockerignore` excludes `.env`, databases and local runs; the key
+  is passed at runtime with `env_file`. Without a `.env`, the app starts with the offline fake LLM.
+- **GitHub Actions** runs two jobs on every push: `test` (all unit tests) and `docker`, which builds
+  the image, starts the API and the dashboard, creates and triages a ticket through the API, and
+  checks the dashboard's health endpoint.
+
 ## API
 
 | Method | Endpoint | What it does |
@@ -204,6 +291,24 @@ app/
   batch.py              command-line job: triage a JSONL file into the database
   evaluate.py           compares results with the labels, writes reports/evaluation.md
   compare.py            compares model runs side by side, writes reports/model_comparison.md
+  dashboard.py          Streamlit page
+  dashboard_data.py     the dashboard's data logic (read-only SQL, KPIs, accuracy), unit-tested
 data/sample_tickets.jsonl   50 labelled tickets (EN/FR) for evaluation
-tests/                      61 tests, no network, API key or database file needed
+reports/                    evaluation and model comparison reports
+docs/dashboard.png          dashboard screenshot
+tests/                      69 tests, no network, API key or database file needed
+Dockerfile                  API / dashboard image
+docker-compose.yml          API + dashboard + shared database volume
+.github/workflows/tests.yml CI: unit tests, then build and smoke-test the container
 ```
+
+## Limitations and next steps
+
+- **Bigger evaluation set.** 50 tickets is enough to find bugs, not to prove accuracy.
+  Next: a few hundred real (anonymised) tickets.
+- **Better signal for human review.** The model's own confidence did not separate right from wrong
+  answers. Options: ask twice and compare, or flag tickets where the rules and the LLM disagree.
+- **Throughput.** Tickets are triaged one at a time inside the request. With real volume,
+  triage would move to a queue with workers, and SQLite (one writer at a time) to PostgreSQL.
+- **Security of the API.** There is no authentication yet; an internal deployment would sit
+  behind the company's SSO.
